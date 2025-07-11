@@ -111,6 +111,9 @@ __ren_init_project() {
   mkdir -p "${REN_STATE}/direnv"
   # shellcheck disable=SC2034
   direnv_layout_dir="${REN_STATE}/direnv"
+
+  # add nested gitignore which ignores the whole state dir
+  echo "**/*" >"$REN_STATE/.gitignore"
 }
 
 #
