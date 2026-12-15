@@ -25,7 +25,9 @@ REN_DO_GCROOTS=${REN_DO_GCROOTS-true}
 # whether to archive the flake inputs and gcroot them (only works if REN_DO_GCROOT is true)
 REN_DO_ARCHIVE=${REN_DO_ARCHIVE-true}
 # whether to enable compat mode which sets PRJ env variables
-REN_DO_PRJ_COMPAT=${REN_DO_PRJ_COMAT-true}
+REN_DO_PRJ_COMPAT=${REN_DO_PRJ_COMPAT-true}
+# optional override for cellsFrom to skip flake evaluation
+REN_CELLS_FROM=${REN_CELLS_FROM-}
 
 #
 # LOGGING
@@ -84,19 +86,84 @@ __ren_require_cmd_version() {
   fi
 }
 
-__cell_path_cache=""
-__ren_get_cell_path() {
-  if [[ -z "$__cell_path_cache" ]]; then
-    local cell="$1"
-    local cellsFrom
-    cellsFrom=$(__ren_nix eval --raw ".#.${REN_FLAKE_ATTR}.cellsFrom" 2>/dev/null || true)
-    if [[ -z "$cellsFrom" ]]; then
-      __ren_log ERROR "Could not determine 'cellsFrom' path from flake."
-      return 1
-    fi
-    __cell_path_cache=$cellsFrom
+__ren_hash_cmd=""
+__ren_init_hash_cmd() {
+  if [[ -n "$__ren_hash_cmd" ]]; then
+    return 0
   fi
-  echo "${REN_ROOT}/${__cell_path_cache}/${cell}"
+  if has sha256sum; then
+    __ren_hash_cmd="sha256sum"
+  elif has sha1sum; then
+    __ren_hash_cmd="sha1sum"
+  elif has shasum; then
+    __ren_hash_cmd="shasum"
+  else
+    return 1
+  fi
+}
+
+__cells_from_cache=""
+__ren_get_cells_from() {
+  if [[ -n "$__cells_from_cache" ]]; then
+    return 0
+  fi
+
+  if [[ -n "${REN_CELLS_FROM:-}" ]]; then
+    __cells_from_cache="$REN_CELLS_FROM"
+    return 0
+  fi
+
+  local cache_file="${REN_STATE}/cells-from-${REN_FLAKE_ATTR}"
+  if [[ -f "$cache_file" && ! "$REN_ROOT/flake.nix" -nt "$cache_file" ]]; then
+    local cached
+    cached=$(<"$cache_file")
+    if [[ -n "$cached" ]]; then
+      __cells_from_cache="$cached"
+      return 0
+    fi
+  fi
+
+  local cellsFrom
+  cellsFrom=$(__ren_nix eval --raw ".#.${REN_FLAKE_ATTR}.cellsFrom" 2>/dev/null || true)
+  if [[ -z "$cellsFrom" ]]; then
+    __ren_log ERROR "Could not determine 'cellsFrom' path from flake."
+    return 1
+  fi
+  __cells_from_cache="$cellsFrom"
+  printf '%s' "$cellsFrom" >"$cache_file"
+}
+
+__ren_get_cell_path() {
+  local -n _cell_path_out="$1"
+  local cell="$2"
+  __ren_get_cells_from || return 1
+  _cell_path_out="${REN_ROOT}/${__cells_from_cache}/${cell}"
+}
+
+__system_cache=""
+__ren_get_system() {
+  if [[ -n "$__system_cache" ]]; then
+    return 0
+  fi
+
+  local cache_file="${REN_STATE}/system-${HOSTTYPE:-unknown}-${OSTYPE:-unknown}"
+  if [[ -f "$cache_file" ]]; then
+    local cached
+    cached=$(<"$cache_file")
+    if [[ -n "$cached" ]]; then
+      __system_cache="$cached"
+      return 0
+    fi
+  fi
+
+  local system
+  system=$(__ren_nix eval --raw --impure --expr builtins.currentSystem)
+  if [[ -z "$system" ]]; then
+    __ren_log ERROR "Could not determine current Nix system."
+    return 1
+  fi
+  __system_cache="$system"
+  printf '%s' "$system" >"$cache_file"
 }
 
 # set in the entrypoint
@@ -152,7 +219,8 @@ __ren_init_prj_spec() {
 
   # load project id if exists
   if [[ -z "${PRJ_ID:-}" && -f "${PRJ_CONFIG_HOME}/prj_id" ]]; then
-    export PRJ_ID=$(<"${PRJ_CONFIG_HOME}/prj_id")
+    PRJ_ID=$(<"${PRJ_CONFIG_HOME}/prj_id")
+    export PRJ_ID
   fi
 
   # PRJ_CACHE_HOME - shared if PRJ_ID is set
@@ -225,15 +293,19 @@ __ren_import_env() {
   done
 }
 
-__ren_add_gcroot() {
-  local storepath="$1" symlink="$2"
-  __ren_log TRACE "Adding GC root: $symlink -> $storepath"
-  __ren_nix build --out-link "$symlink" "$storepath" >/dev/null
-}
-
-__ren_clean_old_gcroots() {
-  __ren_log TRACE "Cleaning old GC roots in $1"
-  rm -rf "${1}/flake-inputs/" "${1}/profile-"*
+__ren_clean_old_profile_generations() {
+  local profile="$1"
+  [[ -L "$profile" ]] || return 0
+  local current_link current_base link
+  current_link=$(readlink "$profile")
+  current_base="${current_link##*/}"
+  for link in "${profile}"-*-link; do
+    [[ -L "$link" ]] || continue
+    if [[ "${link##*/}" != "$current_base" ]]; then
+      __ren_log TRACE "Removing old profile generation: $link"
+      rm -f "$link"
+    fi
+  done
 }
 
 __ren_argsum_suffix() {
@@ -252,51 +324,142 @@ __ren_argsum_suffix() {
   fi
 }
 
-# archive flake inputs and gcroot them
-__ren_add_flake_input_gcroots() {
-  local flake_dir="$1" __layout_dir="$2"
-  __ren_log TRACE "Archiving flake inputs from '$flake_dir'"
+__ren_compute_files_hash() {
+  local -n _hash_out="$1"
+  shift
+  _hash_out=""
+  __ren_init_hash_cmd || return 1
 
-  local flake_inputs_dir="${__layout_dir}/flake-inputs/"
-  mkdir -p "$flake_inputs_dir"
+  local files=() missing=() path
+  for path in "$@"; do
+    if [[ -f "$path" ]]; then
+      files+=("$path")
+    elif [[ ! -d "$path" ]]; then
+      missing+=("$path")
+    fi
+  done
 
-  local flake_inputs_json
-  # run in subshell to not affect the current directory and handle errors gracefully
-  flake_inputs_json=$( (cd "$flake_dir" && __ren_nix flake archive --json --no-write-lock-file -- ".") 2>/dev/null || true)
-
-  if [[ -z "$flake_inputs_json" ]]; then
-    __ren_log TRACE "No inputs found or error archiving flake at '$flake_dir'. Skipping."
-    return
+  local raw_output=""
+  if ((${#files[@]} > 0)); then
+    local sorted_files=()
+    while IFS= read -r path; do
+      [[ -n "$path" ]] && sorted_files+=("$path")
+    done < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort -u)
+    raw_output=$("$__ren_hash_cmd" "${sorted_files[@]}" 2>/dev/null) || return 1
   fi
 
-  while [[ $flake_inputs_json =~ /nix/store/[^\"]+ ]]; do
-    local store_path="${BASH_REMATCH[0]}"
-    [[ -z "$store_path" ]] && continue
-    __ren_add_gcroot "$store_path" "${flake_inputs_dir}/${store_path##*/}"
-    flake_inputs_json="${flake_inputs_json/${store_path}/}"
-  done
+  if ((${#missing[@]} > 0)); then
+    raw_output+=$'\n'"MISSING:${missing[*]}"
+  fi
+
+  local out
+  out=$("$__ren_hash_cmd" <<<"$raw_output") || return 1
+  read -r _hash_out _ <<<"$out"
 }
 
-# updates gcroots
-__ren_update_gcroots() {
-  local __layout_dir="$1" tmp_profile="$2" profile="$3" cell="$4"
-  __ren_add_gcroot "$tmp_profile" "$profile"
-  rm -f "$tmp_profile"*
-  if [ "$REN_DO_ARCHIVE" = true ]; then
-    # add gcroots for the main flake
-    __ren_add_flake_input_gcroots "$REN_ROOT" "$__layout_dir"
+# background worker that archives flake inputs and creates all gcroots in a single nix build
+__ren_archive_flake_inputs_worker() {
+  local __layout_dir="$1" lock_hash="$2"
+  shift 2
+  local flake_dirs=("$@")
 
-    # if a cell is specified, also gcroot it's flake inputs, if it has a flake
-    if [[ -n "$cell" ]]; then
-      local cell_path
-      if cell_path=$(__ren_get_cell_path "$cell"); then
-        if [[ -f "${cell_path}/flake.nix" ]]; then
-          __ren_log TRACE "Found cell flake. Adding GC roots for inputs from '${cell_path}'."
-          __ren_add_flake_input_gcroots "$cell_path" "$__layout_dir"
-        fi
-      fi
+  local lock_dir="${__layout_dir}/flake-inputs.lock"
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    local existing_pid=""
+    [[ -f "${lock_dir}/pid" ]] && existing_pid=$(<"${lock_dir}/pid")
+    if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+      return 0
+    fi
+    rm -rf "$lock_dir"
+    mkdir "$lock_dir" 2>/dev/null || return 0
+  fi
+  printf '%s' "$BASHPID" >"${lock_dir}/pid"
+  # shellcheck disable=SC2064
+  trap "rm -rf -- $(printf '%q' "$lock_dir")" EXIT
+
+  local -A seen_paths=()
+  local unique_paths=()
+  local flake_dir flake_inputs_json store_path
+  for flake_dir in "${flake_dirs[@]}"; do
+    flake_inputs_json=$( (cd "$flake_dir" && __ren_nix flake archive --json --no-write-lock-file -- ".") 2>/dev/null || true)
+    [[ -z "$flake_inputs_json" ]] && continue
+    # skip the top-level repo "path" so we only gcroot flake inputs, not dirty repo snapshots
+    if [[ $flake_inputs_json =~ ,\"path\":\"/nix/store/[^\"]+\"[[:space:]]*\}$ ]]; then
+      flake_inputs_json="${flake_inputs_json%"${BASH_REMATCH[0]}"}"
+    fi
+    while [[ $flake_inputs_json =~ /nix/store/[^\"]+ ]]; do
+      store_path="${BASH_REMATCH[0]}"
+      flake_inputs_json="${flake_inputs_json//${store_path}/}"
+      [[ -z "$store_path" || -n "${seen_paths[$store_path]+x}" ]] && continue
+      seen_paths["$store_path"]=1
+      unique_paths+=("$store_path")
+    done
+  done
+
+  local flake_inputs_dir="${__layout_dir}/flake-inputs"
+  rm -rf "$flake_inputs_dir"
+  mkdir -p "$flake_inputs_dir"
+
+  if ((${#unique_paths[@]} > 0)); then
+    if __ren_nix build --out-link "${flake_inputs_dir}/input" "${unique_paths[@]}" >/dev/null 2>"${__layout_dir}/flake-archive.log"; then
+      rm -f "${__layout_dir}/flake-archive.log"
+      [[ -n "$lock_hash" ]] && printf '%s' "$lock_hash" >"${__layout_dir}/flake-inputs.lock-hash"
+    fi
+  else
+    [[ -n "$lock_hash" ]] && printf '%s' "$lock_hash" >"${__layout_dir}/flake-inputs.lock-hash"
+  fi
+}
+
+# updates flake input gcroots asynchronously when lockfile(s) changed
+__ren_update_flake_input_gcroots_async() {
+  local __layout_dir="$1" cell="$2"
+
+  local flake_dirs=()
+  [[ -f "$REN_ROOT/flake.nix" ]] && flake_dirs+=("$REN_ROOT")
+  if [[ -n "$cell" ]]; then
+    local cell_path
+    if __ren_get_cell_path cell_path "$cell" && [[ -f "${cell_path}/flake.nix" ]]; then
+      flake_dirs+=("$cell_path")
     fi
   fi
+  ((${#flake_dirs[@]} == 0)) && return 0
+
+  local lock_files=() dir
+  for dir in "${flake_dirs[@]}"; do
+    if [[ -f "${dir}/flake.lock" ]]; then
+      lock_files+=("${dir}/flake.lock")
+    elif [[ -f "${dir}/flake.nix" ]]; then
+      lock_files+=("${dir}/flake.nix")
+    fi
+  done
+
+  local lock_hash=""
+  __ren_compute_files_hash lock_hash "${lock_files[@]}" || true
+
+  local flake_inputs_dir="${__layout_dir}/flake-inputs"
+  local lock_hash_file="${__layout_dir}/flake-inputs.lock-hash"
+  if [[ -n "$lock_hash" && -f "$lock_hash_file" && "$(<"$lock_hash_file")" == "$lock_hash" && -d "$flake_inputs_dir" ]]; then
+    local broken=false link
+    for link in "${flake_inputs_dir}"/*; do
+      [[ -L "$link" ]] || continue
+      if [[ ! -e "$link" ]]; then
+        broken=true
+        break
+      fi
+    done
+    if [[ "$broken" = false ]]; then
+      __ren_log TRACE "Flake inputs already archived for current lockfile. Skipping."
+      return 0
+    fi
+  fi
+
+  __ren_log TRACE "Archiving flake inputs in background for: ${flake_dirs[*]}"
+  (
+    (
+      exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
+      __ren_archive_flake_inputs_worker "$__layout_dir" "$lock_hash" "${flake_dirs[@]}"
+    ) </dev/null >/dev/null 2>&1 &
+  )
 }
 
 #
@@ -324,7 +487,7 @@ __ren_watch_cell() {
   local target_spec="$1"
   read -r cell block _ <<<"${target_spec//\// }"
   local cell_path
-  if ! cell_path=$(__ren_get_cell_path "$cell"); then
+  if ! __ren_get_cell_path cell_path "$cell"; then
     __ren_log WARN "Could not determine 'cellsFrom' path from flake. File watching for target files will be incomplete."
     return
   fi
@@ -366,32 +529,52 @@ __ren_setup_watches() {
 # BUILD & CACHE
 #
 
-# returns 1 if rebuild is needed
+# returns 0 if rebuild is needed, 1 if cached environment is still valid
 __ren_is_rebuild_needed() {
-  local profile_rc="$1"
+  local profile="$1" profile_rc="$2"
+  local -n _watch_hash_out="$3"
+  _watch_hash_out=""
+
   if [[ ! -f "$profile_rc" ]]; then
     __ren_log TRACE "No cached profile found at '$profile_rc'. Rebuilding."
-    echo 1
-    return
+    if [ "$REN_DO_WATCH" = true ]; then
+      local watches=()
+      __ren_get_direnv_watches watches
+      __ren_compute_files_hash _watch_hash_out "${watches[@]}" || true
+    fi
+    return 0
   fi
 
   if [ "$REN_DO_WATCH" = true ]; then
     local watches=()
     __ren_get_direnv_watches watches
+    local invalidated_by="" file
     for file in "${watches[@]}"; do
       if [[ "$file" -nt "$profile_rc" ]]; then
-        __ren_log INFO "Cache invalidated by: $file"
-        echo 1
-        return
+        invalidated_by="$file"
+        break
       fi
     done
+
+    if [[ -n "$invalidated_by" ]]; then
+      local watch_hash_file="${profile}.watch-hash"
+      if __ren_compute_files_hash _watch_hash_out "${watches[@]}"; then
+        if [[ -n "$_watch_hash_out" && -f "$watch_hash_file" && "$(<"$watch_hash_file")" == "$_watch_hash_out" ]]; then
+          __ren_log TRACE "Mtime changed ($invalidated_by) but watched file contents unchanged; keeping cache."
+          touch "$profile_rc"
+          return 1
+        fi
+      fi
+      __ren_log INFO "Cache invalidated by: $invalidated_by"
+      return 0
+    fi
   fi
-  echo 0
+  return 1
 }
 
 # returns 0 on success, 1 on failure
 __ren_build_and_cache() {
-  local target_spec="$1" __layout_dir="$2" profile="$3" profile_rc="$4"
+  local target_spec="$1" __layout_dir="$2" profile="$3" profile_rc="$4" watch_hash="${5-}"
   __ren_log INFO "Building shell from '$target_spec'..."
   local flake_attr cell=""
   # allows specifying either flake attr like `./path#devShells.default` or through
@@ -401,24 +584,41 @@ __ren_build_and_cache() {
     __ren_log TRACE "Using direct flake attribute: $flake_attr"
   else
     read -r cell block target <<<"${target_spec//\// }"
-    local system
-    system=$(__ren_nix eval --raw --impure --expr builtins.currentSystem)
-    flake_attr=".#.${system}.${cell}.${block}.${target}"
+    __ren_get_system || return 1
+    flake_attr=".#.${__system_cache}.${cell}.${block}.${target}"
   fi
-  local tmp_profile="${__layout_dir}/tmp-profile.$$"
-  if build_output=$(__ren_nix print-dev-env --profile "$tmp_profile" "$flake_attr"); then
-    __ren_clean_old_gcroots "$__layout_dir"
-    echo "$build_output" >"$profile_rc"
 
-    # only add new gcroots if enabled, cleaning old is always fine
+  local nix_args=(print-dev-env)
+  if [ "$REN_DO_GCROOTS" = true ]; then
+    # migrate old non-profile symlinks created by previous versions
+    if [[ -L "$profile" ]]; then
+      local link_target
+      link_target=$(readlink "$profile")
+      if [[ "$link_target" != *-*-link ]]; then
+        rm -f "$profile"
+      fi
+    fi
+    nix_args+=(--profile "$profile")
+  fi
+  nix_args+=("$flake_attr")
+
+  local build_output
+  if build_output=$(__ren_nix "${nix_args[@]}"); then
+    printf '%s\n' "$build_output" >"$profile_rc"
+    if [[ -n "$watch_hash" ]]; then
+      printf '%s' "$watch_hash" >"${profile}.watch-hash"
+    fi
+
     if [ "$REN_DO_GCROOTS" = true ]; then
-      __ren_update_gcroots "$__layout_dir" "$tmp_profile" "$profile" "$cell"
+      __ren_clean_old_profile_generations "$profile"
+      if [ "$REN_DO_ARCHIVE" = true ]; then
+        __ren_update_flake_input_gcroots_async "$__layout_dir" "$cell"
+      fi
     fi
 
     __ren_log TRACE "Cache for '$target_spec' renewed successfully."
     return 0
   else
-    rm -f "$tmp_profile"*
     return 1
   fi
 }
@@ -459,8 +659,9 @@ use_ren() {
   profile="${__layout_dir}/profile$(__ren_argsum_suffix "$target_spec")"
   profile_rc="${profile}.rc"
 
-  if [[ $(__ren_is_rebuild_needed "$profile_rc") -eq 1 ]]; then
-    if ! __ren_build_and_cache "$target_spec" "$__layout_dir" "$profile" "$profile_rc"; then
+  local watch_hash=""
+  if __ren_is_rebuild_needed "$profile" "$profile_rc" watch_hash; then
+    if ! __ren_build_and_cache "$target_spec" "$__layout_dir" "$profile" "$profile_rc" "$watch_hash"; then
       if [[ -f "$profile_rc" ]]; then
         __ren_log WARN "Nix evaluation failed. Falling back to the last known-good environment."
         export REN_DID_FALLBACK=1
