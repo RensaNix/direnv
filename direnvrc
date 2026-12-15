@@ -89,7 +89,7 @@ __ren_get_cell_path() {
   if [[ -z "$__cell_path_cache" ]]; then
     local cell="$1"
     local cellsFrom
-    cellsFrom=$(__ren_nix eval --raw ".#${REN_FLAKE_ATTR}.cellsFrom" 2>/dev/null || true)
+    cellsFrom=$(__ren_nix eval --raw ".#.${REN_FLAKE_ATTR}.cellsFrom" 2>/dev/null || true)
     if [[ -z "$cellsFrom" ]]; then
       __ren_log ERROR "Could not determine 'cellsFrom' path from flake."
       return 1
@@ -403,7 +403,7 @@ __ren_build_and_cache() {
     read -r cell block target <<<"${target_spec//\// }"
     local system
     system=$(__ren_nix eval --raw --impure --expr builtins.currentSystem)
-    flake_attr=".#${system}.${cell}.${block}.${target}"
+    flake_attr=".#.${system}.${cell}.${block}.${target}"
   fi
   local tmp_profile="${__layout_dir}/tmp-profile.$$"
   if build_output=$(__ren_nix print-dev-env --profile "$tmp_profile" "$flake_attr"); then
